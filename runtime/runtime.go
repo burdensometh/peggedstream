@@ -50,6 +50,9 @@ func Open(config Config, clock Clock) (*Runtime, error) {
 	if clock == nil {
 		clock = time.Now
 	}
+	// Normalize every grace configuration surface into the window value the
+	// engine and its rollback reconstructions read.
+	config.Window.Grace = config.EffectiveGraceNanos()
 	if err := os.MkdirAll(config.DataDir, 0o755); err != nil {
 		return nil, err
 	}
@@ -124,8 +127,20 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 		return publish.Batch{}, err
 	}
 	r.linkEvidence(command, outputs)
+	r.linkRejectionEvidence()
 	return batch, nil
 }
+
+// Rejections returns the queryable late-input refusals recorded by the join
+// engine, including the reason and the original grace deadline.
+func (r *Runtime) Rejections() []domain.Rejection { return r.joiner.Rejections() }
+
+// ListRejections is a descriptive alias of Rejections.
+func (r *Runtime) ListRejections() []domain.Rejection { return r.joiner.Rejections() }
+
+// LateRejections is an alias of Rejections for callers using the feature
+// vocabulary of late arrivals.
+func (r *Runtime) LateRejections() []domain.Rejection { return r.joiner.Rejections() }
 
 type FrontierCommand struct {
 	Action     string      `json:"action"`
@@ -177,6 +192,7 @@ func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) 
 		r.fatal = errors.New("runtime requires reopen after durable frontier could not be published")
 		return publish.Batch{}, err
 	}
+	r.linkEvidence(domain.Command{}, outputs)
 	return batch, nil
 }
 
@@ -260,6 +276,7 @@ func (r *Runtime) replayAfter(offset uint64) error {
 				return err
 			}
 			r.linkEvidence(command, outputs)
+			r.linkRejectionEvidence()
 		case "frontier":
 			var command FrontierCommand
 			if err := json.Unmarshal(frame.Data, &command); err != nil {
@@ -282,6 +299,7 @@ func (r *Runtime) replayAfter(offset uint64) error {
 				return applyErr
 			}
 			outputs = r.joiner.SealEligible(frame.At)
+			r.linkEvidence(domain.Command{}, outputs)
 		default:
 			return errors.New("unknown wal frame kind")
 		}
@@ -308,6 +326,19 @@ func (r *Runtime) linkEvidence(_ domain.Command, outputs []domain.Output) {
 		}
 		if output.Retracts != "" {
 			r.evidence.Add(domain.EvidenceEdge{From: output.ID, To: output.Retracts, Kind: "retracts"})
+		}
+	}
+}
+
+// linkRejectionEvidence exposes each durable rejection through the existing
+// evidence graph as well as the dedicated rejections query. Edge insertion is
+// keyed and therefore idempotent across replay and checkpoint recovery.
+func (r *Runtime) linkRejectionEvidence() {
+	for _, rejection := range r.joiner.Rejections() {
+		r.evidence.Add(domain.EvidenceEdge{From: rejection.LateRef.String(), To: rejection.ID, Kind: "late-rejected"})
+		r.evidence.Add(domain.EvidenceEdge{From: rejection.ID, To: rejection.SealedOutput, Kind: "grace-rejected"})
+		if rejection.SealedRef != nil {
+			r.evidence.Add(domain.EvidenceEdge{From: rejection.SealedRef.String(), To: rejection.ID, Kind: "sealed-unmatched-rejected"})
 		}
 	}
 }

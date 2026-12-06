@@ -145,13 +145,38 @@ type Window struct {
 	After          int64 `json:"after"`
 	LowerInclusive bool  `json:"lower_inclusive"`
 	UpperInclusive bool  `json:"upper_inclusive"`
+	// Grace is the processing-time allowance, in clock nanoseconds, after an
+	// unmatched output is sealed. A matching peer that arrives at or before the
+	// seal instant plus Grace revokes the unmatched and is joined; a later
+	// arrival keeps the sealed conclusion and is recorded as a rejection.
+	Grace int64 `json:"grace,omitempty"`
+	// GracePeriod, GraceWindow, and LateGrace are accepted synonyms for Grace.
+	GracePeriod int64 `json:"grace_period,omitempty"`
+	GraceWindow int64 `json:"grace_window,omitempty"`
+	LateGrace   int64 `json:"late_grace,omitempty"`
 }
 
 func (w Window) Validate() error {
 	if w.Before < 0 || w.After < 0 {
 		return errors.New("window bounds must be non-negative")
 	}
+	for _, value := range []int64{w.Grace, w.GracePeriod, w.GraceWindow, w.LateGrace} {
+		if value < 0 {
+			return errors.New("grace period must be non-negative")
+		}
+	}
 	return nil
+}
+
+// GraceNanos returns the effective grace allowance in clock nanoseconds.
+// The Grace field takes precedence over its aliases.
+func (w Window) GraceNanos() int64 {
+	for _, value := range []int64{w.Grace, w.GracePeriod, w.GraceWindow, w.LateGrace} {
+		if value > 0 {
+			return value
+		}
+	}
+	return 0
 }
 
 func (w Window) Contains(leftTime, rightTime int64) bool {
@@ -184,6 +209,43 @@ type Output struct {
 	Retracts  string     `json:"retracts,omitempty"`
 	Cause     string     `json:"cause"`
 	CreatedAt int64      `json:"created_at"`
+	// SealedAt is the processing-clock instant at which an unmatched output
+	// was published. It is zero for match and retract outputs.
+	SealedAt int64 `json:"sealed_at,omitempty"`
+	// GraceDeadline is the absolute processing-clock instant up to which a
+	// late matching peer may revoke this sealed unmatched. It is persisted
+	// with the output so a restart never extends or recomputes it.
+	GraceDeadline int64 `json:"grace_deadline,omitempty"`
+}
+
+// Rejection reasons recorded when a late peer cannot reopen a sealed
+// unmatched because the grace deadline has passed.
+const (
+	ReasonGraceExpired = "grace-period-expired"
+)
+
+// Rejection is a queryable record of a late input that was refused by the
+// grace boundary. It is not a consumer output: the sealed unmatched remains
+// the published outer-join conclusion.
+type Rejection struct {
+	ID           string     `json:"id"`
+	Reason       string     `json:"reason"`
+	Message      string     `json:"message,omitempty"`
+	LateRef      RecordRef  `json:"late_ref"`
+	SealedOutput string     `json:"sealed_output"`
+	SealedRef    *RecordRef `json:"sealed_ref,omitempty"`
+	SealedAt     int64      `json:"sealed_at,omitempty"`
+	Deadline     int64      `json:"grace_deadline"`
+	At           int64      `json:"at"`
+}
+
+// StableRejectionID derives a deterministic identity for a refused late
+// attempt. Replaying or redelivering the same attempt reconstructs the same
+// rejection and never creates a second record.
+func StableRejectionID(sealedOutput string, late RecordRef, reason string) string {
+	raw := strings.Join([]string{"rejection", reason, sealedOutput, late.String()}, "\x00")
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:16])
 }
 
 func StableOutputID(kind OutputKind, left, right *RecordRef, contract string) string {

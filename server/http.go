@@ -35,6 +35,9 @@ func (a *API) routes() {
 	a.mux.HandleFunc("POST /v1/consumers/{name}/ack", a.ack)
 	a.mux.HandleFunc("POST /v1/checkpoints", a.checkpoint)
 	a.mux.HandleFunc("GET /v1/outputs", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, a.runtime.Outputs()) })
+	a.mux.HandleFunc("GET /v1/rejections", a.rejections)
+	a.mux.HandleFunc("GET /v1/late-rejections", a.rejections)
+	a.mux.HandleFunc("GET /v1/rejects", a.rejections)
 	a.mux.HandleFunc("GET /v1/evidence", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.runtime.Evidence(r.URL.Query().Get("node")))
 	})
@@ -113,6 +116,30 @@ func (a *API) checkpoint(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]string{"path": path})
+}
+
+func (a *API) rejections(w http.ResponseWriter, r *http.Request) {
+	items := a.runtime.Rejections()
+	node := strings.TrimSpace(r.URL.Query().Get("node"))
+	reason := strings.TrimSpace(r.URL.Query().Get("reason"))
+	if node != "" || reason != "" {
+		filtered := make([]domain.Rejection, 0, len(items))
+		for _, item := range items {
+			if reason != "" && item.Reason != reason {
+				continue
+			}
+			if node != "" && item.ID != node && item.SealedOutput != node &&
+				item.LateRef.String() != node && (item.SealedRef == nil || item.SealedRef.String() != node) {
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		items = filtered
+	}
+	if items == nil {
+		items = []domain.Rejection{}
+	}
+	writeJSON(w, http.StatusOK, items)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
