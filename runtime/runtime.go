@@ -3,6 +3,7 @@ package runtime
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -40,7 +41,11 @@ type Runtime struct {
 	outbox    *publish.Outbox
 	wal       *replay.WAL
 	evidence  *replay.Evidence
-	fatal     error
+	// covered is the boundary set of the last restored checkpoint. It seeds the
+	// next checkpoint's proofs for partitions and offsets whose frames were
+	// already truncated away and are therefore absent from the live WAL.
+	covered *replay.Boundaries
+	fatal   error
 }
 
 func Open(config Config, clock Clock) (*Runtime, error) {
@@ -81,6 +86,12 @@ func Open(config Config, clock Clock) (*Runtime, error) {
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
+	}
+	// Without a checkpoint there is no covered prefix, so a WAL whose base has
+	// already advanced past offset 1 means covered frames were lost. Refuse to
+	// replay from the middle rather than silently corrupting sequence state.
+	if base := wal.BaseOffset(); covered == 0 && base > 1 {
+		return nil, fmt.Errorf("wal base offset %d requires a checkpoint covering the missing input prefix, but none exists", base)
 	}
 	if err := r.replayAfter(covered); err != nil {
 		return nil, err
@@ -190,21 +201,65 @@ func (r *Runtime) Ack(name string, generation, batch uint64) error {
 func (r *Runtime) Evidence(node string) []domain.EvidenceEdge { return r.evidence.Around(node) }
 func (r *Runtime) Outputs() []domain.Output                   { return r.joiner.Outputs() }
 
-func (r *Runtime) Checkpoint() (string, error) {
+// CheckpointReport describes the durable checkpoint and the truncation
+// decision taken against it. When Truncated is false, RetainReason carries an
+// actionable explanation and RetainFromOffset is the prefix that must be kept.
+type CheckpointReport struct {
+	Path             string `json:"path"`
+	Truncated        bool   `json:"truncated"`
+	RetainFromOffset uint64 `json:"retain_from_offset"`
+	RetainedFrames   int    `json:"retained_frames"`
+	RemovedFrames    int    `json:"removed_frames"`
+	RetainReason     string `json:"retain_reason,omitempty"`
+}
+
+func (r *Runtime) Checkpoint() (CheckpointReport, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.fatal != nil {
-		return "", r.fatal
+		return CheckpointReport{}, r.fatal
 	}
 	now := r.clock().UnixNano()
 	state := State{Gate: r.gate.Snapshot(), Index: r.index.Snapshot(), Frontier: r.frontiers.Snapshot(), Join: r.joiner.Snapshot(), Outbox: r.outbox.Snapshot(), Evidence: r.evidence.Snapshot()}
 	raw, err := json.Marshal(state)
 	if err != nil {
-		return "", err
+		return CheckpointReport{}, err
+	}
+	boundaries, err := r.buildBoundariesLocked()
+	if err != nil {
+		return CheckpointReport{}, err
 	}
 	path := filepath.Join(r.config.DataDir, "checkpoint.json")
-	err = replay.WriteCheckpoint(path, replay.Checkpoint{Format: 1, WALOffset: r.wal.NextOffset() - 1, CreatedAt: now, State: raw})
-	return path, err
+	checkpoint := replay.Checkpoint{Format: replay.FormatV2, WALOffset: boundaries.InputWALOffset, CreatedAt: now, State: raw, Boundaries: boundaries}
+	if err = replay.WriteCheckpoint(path, checkpoint); err != nil {
+		return CheckpointReport{}, err
+	}
+	// The durable boundary becomes the seed for the next checkpoint, even if
+	// truncation is deferred or only partially removes the prefix.
+	r.covered = boundaries
+
+	// The checkpoint is durable. Only now do we consult the truncation gate:
+	// a lagging proof must never lose the checkpoint, it only keeps the prefix.
+	report := CheckpointReport{Path: path, RetainFromOffset: 1}
+	if err = validateBoundaries(boundaries, r.gate.Snapshot(), r.frontiers.Snapshot(), r.index.Snapshot(), r.joiner.Snapshot(), r.outbox.Snapshot()); err != nil {
+		report.Truncated = false
+		report.RetainReason = err.Error()
+		return report, nil
+	}
+	keepFrom := boundaries.InputWALOffset + 1
+	result, err := r.wal.TruncatePrefix(keepFrom)
+	if err != nil {
+		// Truncation failure leaves the durable checkpoint fully valid; reopen
+		// replays the retained tail. Surface the cause so the caller can act.
+		report.Truncated = false
+		report.RetainReason = "wal truncation failed: " + err.Error()
+		return report, nil
+	}
+	report.Truncated = result.RemovedFrames > 0
+	report.RetainFromOffset = result.KeptFromOffset
+	report.RetainedFrames = result.KeptFrames
+	report.RemovedFrames = result.RemovedFrames
+	return report, nil
 }
 
 func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
@@ -216,8 +271,26 @@ func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
 	if err = json.Unmarshal(checkpoint.State, &state); err != nil {
 		return 0, err
 	}
+	// Durable batches are authoritative: they are the outbox WAL's source of
+	// truth and must never be replaced by the (possibly stale) checkpoint copy.
+	// Consumer positions are in-memory state that only the checkpoint carries,
+	// so they are adopted from there. Refuse to recover if the checkpoint
+	// claims output the durable outbox no longer has.
 	persisted := r.outbox.Snapshot()
-	state.Outbox.Batches = persisted.Batches
+	durableIDs := map[string]struct{}{}
+	for _, batch := range persisted.Batches {
+		for _, event := range batch.Events {
+			durableIDs[event.ID] = struct{}{}
+		}
+	}
+	for _, batch := range state.Outbox.Batches {
+		for _, event := range batch.Events {
+			if _, ok := durableIDs[event.ID]; !ok {
+				return 0, fmt.Errorf("checkpoint references output %s that is absent from the durable outbox", event.ID)
+			}
+		}
+	}
+	mergedOutbox := publish.Snapshot{Batches: persisted.Batches, Consumers: state.Outbox.Consumers}
 	r.gate.Restore(state.Gate)
 	r.index = temporal.Restore(state.Index)
 	r.frontiers = frontier.Restore(state.Frontier)
@@ -226,8 +299,22 @@ func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
 		return 0, err
 	}
 	r.joiner.Restore(state.Join)
-	r.outbox.Restore(state.Outbox)
+	r.outbox.Restore(mergedOutbox)
 	r.evidence.Restore(state.Evidence)
+
+	// The WAL must still contain every frame the checkpoint did not cover.
+	// A base offset beyond the checkpoint means a covered prefix vanished
+	// without its checkpoint proof; that is unrecoverable, not a silent replay.
+	base := r.wal.BaseOffset()
+	if base > checkpoint.WALOffset+1 {
+		return 0, fmt.Errorf("wal base offset %d is ahead of checkpoint offset %d; required input prefix is missing", base, checkpoint.WALOffset)
+	}
+	if checkpoint.Boundaries != nil {
+		if err = validateBoundaries(checkpoint.Boundaries, r.gate.Snapshot(), r.frontiers.Snapshot(), r.index.Snapshot(), r.joiner.Snapshot(), r.outbox.Snapshot()); err != nil {
+			return 0, fmt.Errorf("checkpoint boundaries are inconsistent with durable state: %w", err)
+		}
+		r.covered = checkpoint.Boundaries
+	}
 	return checkpoint.WALOffset, nil
 }
 

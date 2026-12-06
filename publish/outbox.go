@@ -157,3 +157,30 @@ func (o *Outbox) ContainsOutput(id string) bool {
 	}
 	return false
 }
+
+// DurableHighWatermark returns the highest batch ID that has been persisted to
+// the outbox store. A truncation gate must not advance past it.
+func (o *Outbox) DurableHighWatermark() uint64 {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	return uint64(len(o.batches))
+}
+
+// DurableOutputIDs returns the identity of every persisted output, in a stable
+// sorted order, for checkpoint boundary proofs.
+func (o *Outbox) DurableOutputIDs() []string {
+	o.mu.RLock()
+	defer o.mu.RUnlock()
+	seen := map[string]struct{}{}
+	for _, batch := range o.batches {
+		for _, event := range batch.Events {
+			seen[event.ID] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for id := range seen {
+		out = append(out, id)
+	}
+	sort.Strings(out)
+	return out
+}

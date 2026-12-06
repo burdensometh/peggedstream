@@ -107,12 +107,12 @@ func (a *API) ack(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 func (a *API) checkpoint(w http.ResponseWriter, _ *http.Request) {
-	path, err := a.runtime.Checkpoint()
+	report, err := a.runtime.Checkpoint()
 	if err != nil {
 		writeError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]string{"path": path})
+	writeJSON(w, http.StatusCreated, report)
 }
 
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {

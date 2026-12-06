@@ -49,5 +49,9 @@ Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active 
 - Amendment output is one durable batch containing retractions before replacements.
 - WAL and outbox frames carry length and SHA-256; a torn or corrupt tail is rejected.
 - Checkpoint recovery replays only the uncovered WAL tail and reconciles already durable output IDs.
+- A checkpoint (format 2) carries explicit boundaries: per-partition input sequence and frame offset, frontier proofs, the durable outbox high-water mark plus every referenced output ID, and generation-fenced consumer positions.
+- The input WAL is prefix-truncated only after the checkpoint is durable and every boundary is consistent. A lagging proof keeps the required prefix and the checkpoint response returns an actionable `retain_reason` instead of deleting frames.
+- Truncation rewrites the WAL through a fsynced temp file and an atomic rename, stamping a base-offset header so absolute frame offsets stay contiguous; legacy headerless WALs still open at base offset 1.
+- A crash between the durable checkpoint and the truncation rename still reopens: covered frames are skipped by offset while outputs reconcile against the append-only outbox, so sealed pending input and acknowledged output are neither lost nor replayed. A WAL whose base advances past its checkpoint is rejected rather than replayed from the middle.
 
 Run the native suite with `go test ./...`. The author package contains independent workload/oracle and controlled-defect evidence; it is intentionally absent from this production tree.
