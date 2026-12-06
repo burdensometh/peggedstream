@@ -67,7 +67,7 @@ func Open(config Config, clock Clock) (*Runtime, error) {
 	}
 	idx := temporal.NewIndex()
 	frontiers := frontier.NewTracker()
-	joiner, err := join.New(config.Window, config.Contract, idx, frontiers)
+	joiner, err := join.New(config.Window, config.effectiveMode(), config.Contract, idx, frontiers)
 	if err != nil {
 		return nil, err
 	}
@@ -118,7 +118,7 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 	batch, err := r.outbox.Commit(outputs, now)
 	if err != nil {
 		r.index = temporal.Restore(indexBefore)
-		r.joiner, _ = join.New(r.config.Window, r.config.Contract, r.index, r.frontiers)
+		r.joiner, _ = join.New(r.config.Window, r.config.effectiveMode(), r.config.Contract, r.index, r.frontiers)
 		r.joiner.Restore(joinBefore)
 		r.fatal = errors.New("runtime requires reopen after durable input could not be published")
 		return publish.Batch{}, err
@@ -165,7 +165,7 @@ func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) 
 	if _, err = r.wal.Append("frontier", now, command); err != nil {
 		r.frontiers = frontier.Restore(frontierBefore)
 		joinBefore := r.joiner.Snapshot()
-		r.joiner, _ = join.New(r.config.Window, r.config.Contract, r.index, r.frontiers)
+		r.joiner, _ = join.New(r.config.Window, r.config.effectiveMode(), r.config.Contract, r.index, r.frontiers)
 		r.joiner.Restore(joinBefore)
 		return publish.Batch{}, err
 	}
@@ -221,7 +221,7 @@ func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
 	r.gate.Restore(state.Gate)
 	r.index = temporal.Restore(state.Index)
 	r.frontiers = frontier.Restore(state.Frontier)
-	r.joiner, err = join.New(r.config.Window, r.config.Contract, r.index, r.frontiers)
+	r.joiner, err = join.New(r.config.Window, r.config.effectiveMode(), r.config.Contract, r.index, r.frontiers)
 	if err != nil {
 		return 0, err
 	}

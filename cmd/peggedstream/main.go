@@ -18,8 +18,13 @@ func main() {
 	listen := flag.String("listen", "127.0.0.1:8086", "HTTP listen address")
 	before := flag.Int64("before", 30, "allowed time before left record")
 	after := flag.Int64("after", 30, "allowed time after left record")
+	mode := flag.String("mode", "windowed", "join mode: windowed or as-of")
 	flag.Parse()
-	rt, err := runtime.Open(runtime.Config{DataDir: *data, Contract: "bounded-v1", Window: domain.Window{Before: *before, After: *after, LowerInclusive: true, UpperInclusive: true}}, time.Now)
+	joinMode, err := domain.ParseJoinMode(*mode)
+	if err != nil {
+		log.Fatal(err)
+	}
+	rt, err := runtime.Open(runtime.Config{DataDir: *data, Contract: "bounded-v1", Mode: joinMode, Window: domain.Window{Before: *before, After: *after, LowerInclusive: true, UpperInclusive: true}}, time.Now)
 	if err != nil {
 		log.Fatal(err)
 	}

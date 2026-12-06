@@ -36,6 +36,32 @@ func (s Side) Opposite() Side {
 
 func (s Side) Valid() bool { return s == Left || s == Right }
 
+// JoinMode selects how an input record is matched against the opposite side.
+//
+// JoinModeWindowed is the original interval semantics: every opposite-side
+// record inside the window is matched. JoinModeAsOf chooses a single right
+// version per left record: the nearest right version whose event time is not
+// later than the left record.
+type JoinMode string
+
+const (
+	JoinModeWindowed JoinMode = "windowed"
+	JoinModeAsOf     JoinMode = "as-of"
+)
+
+func ParseJoinMode(raw string) (JoinMode, error) {
+	switch JoinMode(strings.ToLower(strings.TrimSpace(raw))) {
+	case "", JoinModeWindowed:
+		return JoinModeWindowed, nil
+	case JoinModeAsOf, "asof", "as_of":
+		return JoinModeAsOf, nil
+	default:
+		return "", fmt.Errorf("unknown join mode %q", raw)
+	}
+}
+
+func (m JoinMode) Valid() bool { return m == JoinModeWindowed || m == JoinModeAsOf }
+
 type RecordID struct {
 	Side      Side   `json:"side"`
 	Source    string `json:"source"`

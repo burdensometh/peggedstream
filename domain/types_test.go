@@ -16,6 +16,24 @@ func TestWindowEndpointContracts(t *testing.T) {
 	}
 }
 
+func TestParseJoinModeDefaultsAndAliases(t *testing.T) {
+	for _, raw := range []string{"", "windowed", "WINDOWED"} {
+		mode, err := ParseJoinMode(raw)
+		if err != nil || mode != JoinModeWindowed {
+			t.Fatalf("raw %q -> %q err=%v", raw, mode, err)
+		}
+	}
+	for _, raw := range []string{"as-of", "asof", "as_of", "AS-OF"} {
+		mode, err := ParseJoinMode(raw)
+		if err != nil || mode != JoinModeAsOf {
+			t.Fatalf("raw %q -> %q err=%v", raw, mode, err)
+		}
+	}
+	if _, err := ParseJoinMode("nearest"); err == nil {
+		t.Fatal("unknown mode accepted")
+	}
+}
+
 func TestStableOutputIdentityIncludesVersions(t *testing.T) {
 	id := RecordID{Side: Left, Source: "l", Partition: "p", Sequence: 1}
 	right := RecordRef{ID: RecordID{Side: Right, Source: "r", Partition: "p", Sequence: 1}, Version: 1}

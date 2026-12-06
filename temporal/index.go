@@ -121,6 +121,30 @@ func (idx *Index) AllActive() []domain.Record {
 	return out
 }
 
+// ActiveByKey returns the active, non-deleted records on the given side and
+// key, sorted by event time then input identity for deterministic iteration.
+func (idx *Index) ActiveByKey(side domain.Side, key string) []domain.Record {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	ids := idx.byKey[side][key]
+	out := make([]domain.Record, 0, len(ids))
+	for id := range ids {
+		history := idx.histories[id]
+		record := history.Versions[history.Active]
+		if record.Deleted {
+			continue
+		}
+		out = append(out, cloneRecord(record))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].EventTime != out[j].EventTime {
+			return out[i].EventTime < out[j].EventTime
+		}
+		return out[i].ID.String() < out[j].ID.String()
+	})
+	return out
+}
+
 func (idx *Index) Snapshot() IndexSnapshot {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()

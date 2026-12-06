@@ -40,12 +40,34 @@ Advance the opposite frontier beyond a record's window to seal an unmatched outp
 
 Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active outputs and retractions, while `GET /v1/evidence?node=<record-ref-or-output-id>` returns adjacent input/output proof edges.
 
+## Join modes
+
+`windowed` (default) is the original interval semantics: an arriving record is
+matched with every opposite-side record inside the window. `as-of` publishes at
+most one match per left record: the nearest right version whose event time is
+not later than the left record and that still falls inside the window. Ties on
+event time are broken by the greatest active version, then the greatest input
+identity, so selection is deterministic and independent of arrival order.
+
+Select the mode with `-mode as-of` or `Config.Mode`. In as-of mode a right
+amendment or delete retracts the superseded left selection and, when another
+right version is still nearest, emits the replacement; a left record that loses
+its nearest right becomes pending again and is sealed as unmatched only once the
+existing opposite-frontier rule proves its window closed. Because the mapping is
+canonical, replaying the WAL from the start after a checkpoint reproduces the
+same selections as a fresh computation.
+
+```sh
+go run ./cmd/peggedstream -data "$(pwd)/var" -mode as-of -before 30 -after 30
+```
+
 ## Correctness model
 
 - A request ID is permanently bound to one command digest.
 - First-seen partition sequences are contiguous; amendments advance a record version by exactly one.
 - Join keys and event times are immutable across versions.
 - Match identity includes both input identities and versions, never enumeration order.
+- In as-of mode each left record selects one nearest right version; revisions and deletes retract the old selection before publishing the new one.
 - Amendment output is one durable batch containing retractions before replacements.
 - WAL and outbox frames carry length and SHA-256; a torn or corrupt tail is rejected.
 - Checkpoint recovery replays only the uncovered WAL tail and reconciles already durable output IDs.
