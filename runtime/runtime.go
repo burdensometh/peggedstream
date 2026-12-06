@@ -190,6 +190,35 @@ func (r *Runtime) Ack(name string, generation, batch uint64) error {
 func (r *Runtime) Evidence(node string) []domain.EvidenceEdge { return r.evidence.Around(node) }
 func (r *Runtime) Outputs() []domain.Output                   { return r.joiner.Outputs() }
 
+// Reclaim attempts safe outbox reclamation. A batch body is dropped only when
+// (1) every consumer generation has acknowledged past it, (2) none of its
+// outputs remains an active join result, and (3) every retraction it carries
+// already has compact evidence for its target. Everything dropped remains
+// explainable through the retained compact units.
+func (r *Runtime) Reclaim() (publish.ReclaimReport, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fatal != nil {
+		return publish.ReclaimReport{}, r.fatal
+	}
+	return r.outbox.Reclaim(r.clock().UnixNano(), r.joiner.ActiveIDs())
+}
+
+// ReclaimedThrough reports the highest compacted batch id.
+func (r *Runtime) ReclaimedThrough() uint64 { return r.outbox.ReclaimedThrough() }
+
+// CompactUnits exposes the compact evidence for reclaimed outputs.
+func (r *Runtime) CompactUnits() []publish.ReclaimUnit { return r.outbox.CompactUnits() }
+
+// LookupOutput explains an output id whether it is live or has been reclaimed:
+// a live body is returned directly; a reclaimed id resolves to its compact unit.
+func (r *Runtime) LookupOutput(id string) (publish.ReclaimUnit, bool) {
+	return r.outbox.CompactUnit(id)
+}
+
+// ConsumersList exposes registered consumer generations and ack positions.
+func (r *Runtime) ConsumersList() []publish.Consumer { return r.outbox.Consumers() }
+
 func (r *Runtime) Checkpoint() (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -216,8 +245,10 @@ func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
 	if err = json.Unmarshal(checkpoint.State, &state); err != nil {
 		return 0, err
 	}
-	persisted := r.outbox.Snapshot()
-	state.Outbox.Batches = persisted.Batches
+	// The durable outbox log (live bodies plus compaction markers rebuilt
+	// during Open) is the authority for published state; the checkpoint cannot
+	// resurrect reclaimed bodies. Consumer ack positions are still rehydrated
+	// from the checkpoint so reclaim watermarks survive a restart.
 	r.gate.Restore(state.Gate)
 	r.index = temporal.Restore(state.Index)
 	r.frontiers = frontier.Restore(state.Frontier)
@@ -226,7 +257,7 @@ func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
 		return 0, err
 	}
 	r.joiner.Restore(state.Join)
-	r.outbox.Restore(state.Outbox)
+	r.outbox.RestoreConsumers(state.Outbox.Consumers)
 	r.evidence.Restore(state.Evidence)
 	return checkpoint.WALOffset, nil
 }

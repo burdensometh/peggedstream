@@ -33,11 +33,13 @@ func (a *API) routes() {
 	a.mux.HandleFunc("POST /v1/consumers/open", a.openConsumer)
 	a.mux.HandleFunc("GET /v1/consumers/{name}/poll", a.poll)
 	a.mux.HandleFunc("POST /v1/consumers/{name}/ack", a.ack)
+	a.mux.HandleFunc("POST /v1/reclaim", a.reclaim)
 	a.mux.HandleFunc("POST /v1/checkpoints", a.checkpoint)
 	a.mux.HandleFunc("GET /v1/outputs", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, a.runtime.Outputs()) })
 	a.mux.HandleFunc("GET /v1/evidence", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.runtime.Evidence(r.URL.Query().Get("node")))
 	})
+	a.mux.HandleFunc("GET /v1/compact", a.compact)
 }
 
 func (a *API) ingest(w http.ResponseWriter, r *http.Request) {
@@ -105,6 +107,26 @@ func (a *API) ack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+func (a *API) reclaim(w http.ResponseWriter, _ *http.Request) {
+	report, err := a.runtime.Reclaim()
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+func (a *API) compact(w http.ResponseWriter, r *http.Request) {
+	if id := r.URL.Query().Get("output"); id != "" {
+		unit, ok := a.runtime.LookupOutput(id)
+		if !ok {
+			writeError(w, errors.New("unknown reclaimed output"))
+			return
+		}
+		writeJSON(w, http.StatusOK, unit)
+		return
+	}
+	writeJSON(w, http.StatusOK, a.runtime.CompactUnits())
 }
 func (a *API) checkpoint(w http.ResponseWriter, _ *http.Request) {
 	path, err := a.runtime.Checkpoint()

@@ -191,6 +191,19 @@ func (e *Engine) Outputs() []domain.Output {
 	return out
 }
 
+// ActiveIDs is the set of outputs that are still live join results. Reclamation
+// must never remove a batch whose event id appears here: the output remains an
+// active result until a later revision retracts it.
+func (e *Engine) ActiveIDs() map[string]struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make(map[string]struct{}, len(e.activeOutputs))
+	for id := range e.activeOutputs {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
 func (e *Engine) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()

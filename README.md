@@ -38,7 +38,21 @@ curl -i -X POST http://127.0.0.1:8086/v1/consumers/settlement/ack -H 'content-ty
 
 Advance the opposite frontier beyond a record's window to seal an unmatched output. `idle` temporarily removes a partition from the minimum only until its lease expires; generation handoff fences the old owner.
 
-Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active outputs and retractions, while `GET /v1/evidence?node=<record-ref-or-output-id>` returns adjacent input/output proof edges.
+Reclaim outbox space once every consumer has drained a batch. Reclamation is conservative and safe:
+
+```sh
+curl -sS -X POST http://127.0.0.1:8086/v1/reclaim
+curl -sS 'http://127.0.0.1:8086/v1/compact'
+curl -sS 'http://127.0.0.1:8086/v1/compact?output=<output-id>'
+```
+
+A batch body is dropped only when all of the following hold:
+
+1. **Every registered consumer generation has acknowledged past the batch.** The reclaim watermark is the minimum ack position across all consumers, so a slow consumer is never carried past its position by a faster one. With no consumers, nothing is reclaimed.
+2. **No output in the batch is still an active join result.** A match stays live until a later amendment or delete retracts it; an unmatched output stays live once sealed.
+3. **Every retraction the batch carries already has compact evidence for its target**, so later revisions can still reconstruct the retraction chain.
+
+Reclaimed bodies are replaced by compact units that keep the output id, kind, input refs, retraction link, cause and a digest of the original payload. The physical outbox log is atomically rewritten (temp file, fsync, rename) with the surviving batches plus a single self-contained compaction marker; an interrupted reclaim resumes on reopen without losing an output reference. `GET /v1/outputs` shows active outputs and retractions, while `GET /v1/evidence?node=<record-ref-or-output-id>` returns adjacent input/output proof edges and `GET /v1/compact` explains reclaimed outputs.
 
 ## Correctness model
 
@@ -49,5 +63,6 @@ Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active 
 - Amendment output is one durable batch containing retractions before replacements.
 - WAL and outbox frames carry length and SHA-256; a torn or corrupt tail is rejected.
 - Checkpoint recovery replays only the uncovered WAL tail and reconciles already durable output IDs.
+- Reclamation only removes a contiguous, fully-acknowledged, inactive prefix; every removed output remains explainable through compact evidence, and batch ids stay contiguous across the compacted prefix.
 
 Run the native suite with `go test ./...`. The author package contains independent workload/oracle and controlled-defect evidence; it is intentionally absent from this production tree.
