@@ -3,12 +3,14 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"peggedstream/domain"
 	"peggedstream/publish"
+	"peggedstream/replay"
 	"peggedstream/runtime"
 )
 
@@ -22,7 +24,17 @@ func New(rt *runtime.Runtime) *API {
 	api.routes()
 	return api
 }
-func (a *API) Handler() http.Handler { return requestLimit(a.mux, 2<<20) }
+func (a *API) Handler() http.Handler {
+	// Migration snapshots are full state dumps and may exceed the 2 MiB
+	// request limit used for individual commands.
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		maxBytes := int64(2 << 20)
+		if r.URL.Path == "/v1/migrate" {
+			maxBytes = 64 << 20
+		}
+		requestLimit(a.mux, maxBytes).ServeHTTP(w, r)
+	})
+}
 
 func (a *API) routes() {
 	a.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -34,9 +46,35 @@ func (a *API) routes() {
 	a.mux.HandleFunc("GET /v1/consumers/{name}/poll", a.poll)
 	a.mux.HandleFunc("POST /v1/consumers/{name}/ack", a.ack)
 	a.mux.HandleFunc("POST /v1/checkpoints", a.checkpoint)
+	a.mux.HandleFunc("POST /v1/migrate", a.migrateV1)
+	a.mux.HandleFunc("GET /v1/migration", a.migrationStatus)
 	a.mux.HandleFunc("GET /v1/outputs", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, a.runtime.Outputs()) })
 	a.mux.HandleFunc("GET /v1/evidence", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.runtime.Evidence(r.URL.Query().Get("node")))
+	})
+}
+
+// migrateV1 accepts a raw peggedstream-v1 snapshot document and migrates it
+// into the running service's data directory. The call is idempotent: sending
+// the same snapshot again resumes/reconciles the migration without duplicating
+// outputs.
+func (a *API) migrateV1(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	report, err := a.runtime.MigrateV1(raw)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (a *API) migrationStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"report": a.runtime.MigrationStatus(),
 	})
 }
 
@@ -131,8 +169,13 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
-	if errors.Is(err, publish.ErrConsumerFenced) {
+	switch {
+	case errors.Is(err, publish.ErrConsumerFenced):
 		status = http.StatusConflict
+	case errors.Is(err, runtime.ErrMigrationDigestMismatch), errors.Is(err, runtime.ErrMigrationTargetBusy):
+		status = http.StatusConflict
+	case errors.Is(err, replay.ErrV1Snapshot):
+		status = http.StatusBadRequest
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})
 }

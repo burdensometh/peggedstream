@@ -4,8 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"sort"
-
-	"peggedstream/domain"
 )
 
 type V1Record struct {
@@ -28,9 +26,9 @@ type V1Snapshot struct {
 
 func EncodeV1(snapshot V1Snapshot) ([]byte, error) {
 	if snapshot.Format == "" {
-		snapshot.Format = "peggedstream-v1"
+		snapshot.Format = V1Format
 	}
-	if snapshot.Format != "peggedstream-v1" {
+	if snapshot.Format != V1Format {
 		return nil, errors.New("invalid v1 format")
 	}
 	sort.Slice(snapshot.Records, func(i, j int) bool {
@@ -54,18 +52,13 @@ func DecodeV1(raw []byte) (V1Snapshot, error) {
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
 		return snapshot, err
 	}
-	if snapshot.Format != "peggedstream-v1" {
+	if snapshot.Format != V1Format {
 		return snapshot, errors.New("not a peggedstream v1 snapshot")
 	}
-	for _, record := range snapshot.Records {
-		side, err := domain.ParseSide(record.Side)
-		if err != nil {
-			return snapshot, err
-		}
-		id := domain.RecordID{Side: side, Source: record.Source, Partition: record.Partition, Sequence: record.Sequence}
-		if err := id.Validate(); err != nil {
-			return snapshot, err
-		}
+	// Structural decoding alone is not enough for migration: refuse snapshots
+	// whose records, frontier keys or cursors are semantically incomplete.
+	if err := ValidateV1(snapshot); err != nil {
+		return snapshot, err
 	}
 	return snapshot, nil
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"peggedstream/domain"
@@ -41,6 +42,11 @@ type Runtime struct {
 	wal       *replay.WAL
 	evidence  *replay.Evidence
 	fatal     error
+
+	// lastMigration holds the report of the most recent in-process v1
+	// migration (HTTP endpoint); CLI/process migrations return the report
+	// directly and persist the durable journal.
+	lastMigration atomic.Pointer[MigrationReport]
 }
 
 func Open(config Config, clock Clock) (*Runtime, error) {
@@ -123,7 +129,7 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 		r.fatal = errors.New("runtime requires reopen after durable input could not be published")
 		return publish.Batch{}, err
 	}
-	r.linkEvidence(command, outputs)
+	r.linkEvidence(outputs)
 	return batch, nil
 }
 
@@ -141,6 +147,13 @@ type FrontierCommand struct {
 func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.applyFrontierLocked(command)
+}
+
+// applyFrontierLocked runs a frontier command while the caller holds r.mu.
+// The v1 migration driver uses it after its own idempotency check so a
+// recovered registration is adopted rather than re-registered.
+func (r *Runtime) applyFrontierLocked(command FrontierCommand) (publish.Batch, error) {
 	if r.fatal != nil {
 		return publish.Batch{}, r.fatal
 	}
@@ -177,6 +190,9 @@ func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) 
 		r.fatal = errors.New("runtime requires reopen after durable frontier could not be published")
 		return publish.Batch{}, err
 	}
+	// Sealed-unmatched outputs must carry the same input→output proof edges
+	// as matches and amendments so evidence explains every emitted output.
+	r.linkEvidence(outputs)
 	return batch, nil
 }
 
@@ -259,7 +275,7 @@ func (r *Runtime) replayAfter(offset uint64) error {
 			if err != nil {
 				return err
 			}
-			r.linkEvidence(command, outputs)
+			r.linkEvidence(outputs)
 		case "frontier":
 			var command FrontierCommand
 			if err := json.Unmarshal(frame.Data, &command); err != nil {
@@ -294,11 +310,15 @@ func (r *Runtime) replayAfter(offset uint64) error {
 		if _, err := r.outbox.Commit(missing, frame.At); err != nil {
 			return err
 		}
+		// Reconcile proof edges for every output this frame produced,
+		// including sealed-unmatched outputs whose batch was already
+		// durable and therefore absent from the missing list.
+		r.linkEvidence(outputs)
 	}
 	return nil
 }
 
-func (r *Runtime) linkEvidence(_ domain.Command, outputs []domain.Output) {
+func (r *Runtime) linkEvidence(outputs []domain.Output) {
 	for _, output := range outputs {
 		refs := []*domain.RecordRef{output.Left, output.Right}
 		for _, ref := range refs {

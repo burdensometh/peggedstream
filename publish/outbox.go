@@ -68,6 +68,28 @@ func (o *Outbox) OpenConsumer(name string) Consumer {
 	return c
 }
 
+// SeedCursor installs a consumer cursor carried over from a legacy v1
+// snapshot. The cursor's numeric position is preserved as AckBatch (the same
+// offset the current ack/poll protocol uses); generation defaults to one when
+// the consumer has no generation yet. An existing generation is never
+// downgraded and an existing ack position never moves backwards, matching the
+// ack invariant. Migration retries therefore call this repeatedly with the
+// same value without duplicating or regressing the cursor.
+func (o *Outbox) SeedCursor(name string, generation, ackBatch uint64) Consumer {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	c := o.consumers[name]
+	c.Name = name
+	if c.Generation == 0 {
+		c.Generation = generation
+	}
+	if ackBatch > c.AckBatch {
+		c.AckBatch = ackBatch
+	}
+	o.consumers[name] = c
+	return c
+}
+
 func (o *Outbox) Poll(name string, generation, after uint64, limit int) ([]Batch, error) {
 	o.mu.RLock()
 	defer o.mu.RUnlock()
