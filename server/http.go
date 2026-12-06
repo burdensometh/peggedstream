@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"peggedstream/domain"
+	"peggedstream/join"
 	"peggedstream/publish"
 	"peggedstream/runtime"
 )
@@ -34,6 +35,10 @@ func (a *API) routes() {
 	a.mux.HandleFunc("GET /v1/consumers/{name}/poll", a.poll)
 	a.mux.HandleFunc("POST /v1/consumers/{name}/ack", a.ack)
 	a.mux.HandleFunc("POST /v1/checkpoints", a.checkpoint)
+	a.mux.HandleFunc("POST /v1/admin/pause", a.pause)
+	a.mux.HandleFunc("POST /v1/admin/resume", a.resume)
+	a.mux.HandleFunc("POST /v1/admin/window", a.changeWindow)
+	a.mux.HandleFunc("GET /v1/admin/status", a.status)
 	a.mux.HandleFunc("GET /v1/outputs", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, a.runtime.Outputs()) })
 	a.mux.HandleFunc("GET /v1/evidence", func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, a.runtime.Evidence(r.URL.Query().Get("node")))
@@ -115,6 +120,36 @@ func (a *API) checkpoint(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]string{"path": path})
 }
 
+func (a *API) pause(w http.ResponseWriter, _ *http.Request) {
+	if err := a.runtime.Pause(); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.runtime.Status())
+}
+func (a *API) resume(w http.ResponseWriter, _ *http.Request) {
+	if err := a.runtime.Resume(); err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, a.runtime.Status())
+}
+func (a *API) changeWindow(w http.ResponseWriter, r *http.Request) {
+	var window domain.Window
+	if !decode(w, r, &window) {
+		return
+	}
+	result, err := a.runtime.ChangeWindow(window)
+	if err != nil {
+		writeError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, result)
+}
+func (a *API) status(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, a.runtime.Status())
+}
+
 func decode(w http.ResponseWriter, r *http.Request, dst any) bool {
 	decoder := json.NewDecoder(r.Body)
 	decoder.DisallowUnknownFields()
@@ -131,7 +166,7 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 func writeError(w http.ResponseWriter, err error) {
 	status := http.StatusBadRequest
-	if errors.Is(err, publish.ErrConsumerFenced) {
+	if errors.Is(err, publish.ErrConsumerFenced) || errors.Is(err, runtime.ErrPublicationPaused) || errors.Is(err, runtime.ErrPublicationNotPaused) || errors.Is(err, join.ErrWindowHistoryUnavailable) {
 		status = http.StatusConflict
 	}
 	writeJSON(w, status, map[string]string{"error": err.Error()})

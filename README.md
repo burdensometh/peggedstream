@@ -40,6 +40,15 @@ Advance the opposite frontier beyond a record's window to seal an unmatched outp
 
 Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active outputs and retractions, while `GET /v1/evidence?node=<record-ref-or-output-id>` returns adjacent input/output proof edges.
 
+## Pausing publication and changing the join window
+
+`POST /v1/admin/pause` quiesces the apply pipeline: record and frontier commands are rejected with 409 until `POST /v1/admin/resume`. While paused, `POST /v1/admin/window` replaces the join window at a determined input position — the WAL offset of the change, returned as `effective_offset` and shown with the current window by `GET /v1/admin/status`.
+
+- Results sealed before the change (frontier-sealed unmatched outputs) keep their old-rule interpretation and are never re-evaluated.
+- Every unsealed record moves to the new window. Tentative matches it invalidates are retracted, and the retractions and replacement matches commit as one consumer batch.
+- If the new window would match a sealed record against history that is no longer negotiable, the whole switch is rejected; the previous window, results, and watermarks are preserved.
+- The effective position is restored on reopen. Late arrivals and WAL replays cannot publish the same record twice under both rule sets: match identity is window-independent, and recovery reconciles recomputed outputs against the durable outbox.
+
 ## Correctness model
 
 - A request ID is permanently bound to one command digest.
@@ -47,6 +56,7 @@ Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active 
 - Join keys and event times are immutable across versions.
 - Match identity includes both input identities and versions, never enumeration order.
 - Amendment output is one durable batch containing retractions before replacements.
+- A window change is one durable batch containing retractions before replacements and reseals.
 - WAL and outbox frames carry length and SHA-256; a torn or corrupt tail is rejected.
 - Checkpoint recovery replays only the uncovered WAL tail and reconciles already durable output IDs.
 

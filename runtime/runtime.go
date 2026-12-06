@@ -19,28 +19,37 @@ import (
 
 type Clock func() time.Time
 
+var (
+	ErrPublicationPaused    = errors.New("publication is paused")
+	ErrPublicationNotPaused = errors.New("window change requires paused publication")
+)
+
 type State struct {
-	Gate     ingest.GateSnapshot     `json:"gate"`
-	Index    temporal.IndexSnapshot  `json:"index"`
-	Frontier frontier.Snapshot       `json:"frontier"`
-	Join     join.Snapshot           `json:"join"`
-	Outbox   publish.Snapshot        `json:"outbox"`
-	Evidence replay.EvidenceSnapshot `json:"evidence"`
+	Gate            ingest.GateSnapshot     `json:"gate"`
+	Index           temporal.IndexSnapshot  `json:"index"`
+	Frontier        frontier.Snapshot       `json:"frontier"`
+	Join            join.Snapshot           `json:"join"`
+	Outbox          publish.Snapshot        `json:"outbox"`
+	Evidence        replay.EvidenceSnapshot `json:"evidence"`
+	Paused          bool                    `json:"paused"`
+	WindowEffective uint64                  `json:"window_effective"`
 }
 
 type Runtime struct {
-	mu        sync.Mutex
-	config    Config
-	clock     Clock
-	gate      *ingest.Gate
-	journal   *ingest.Journal
-	index     *temporal.Index
-	frontiers *frontier.Tracker
-	joiner    *join.Engine
-	outbox    *publish.Outbox
-	wal       *replay.WAL
-	evidence  *replay.Evidence
-	fatal     error
+	mu              sync.Mutex
+	config          Config
+	clock           Clock
+	gate            *ingest.Gate
+	journal         *ingest.Journal
+	index           *temporal.Index
+	frontiers       *frontier.Tracker
+	joiner          *join.Engine
+	outbox          *publish.Outbox
+	wal             *replay.WAL
+	evidence        *replay.Evidence
+	paused          bool
+	windowEffective uint64
+	fatal           error
 }
 
 func Open(config Config, clock Clock) (*Runtime, error) {
@@ -94,6 +103,9 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 	if r.fatal != nil {
 		return publish.Batch{}, r.fatal
 	}
+	if r.paused {
+		return publish.Batch{}, ErrPublicationPaused
+	}
 	now := r.clock().UnixNano()
 	gateBefore := r.gate.Snapshot()
 	decision, err := r.gate.Decide(command)
@@ -123,7 +135,7 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 		r.fatal = errors.New("runtime requires reopen after durable input could not be published")
 		return publish.Batch{}, err
 	}
-	r.linkEvidence(command, outputs)
+	r.linkEvidence(outputs)
 	return batch, nil
 }
 
@@ -143,6 +155,9 @@ func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) 
 	defer r.mu.Unlock()
 	if r.fatal != nil {
 		return publish.Batch{}, r.fatal
+	}
+	if r.paused {
+		return publish.Batch{}, ErrPublicationPaused
 	}
 	now := r.clock().UnixNano()
 	frontierBefore := r.frontiers.Snapshot()
@@ -180,6 +195,108 @@ func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) 
 	return batch, nil
 }
 
+// WindowCommand is the durable record of a join-window change. Its WAL
+// offset is the determined input position at which the new rules take
+// effect: frames after it are interpreted under the new window.
+type WindowCommand struct {
+	Window domain.Window `json:"window"`
+}
+
+type WindowResult struct {
+	EffectiveOffset uint64        `json:"effective_offset"`
+	Batch           publish.Batch `json:"batch"`
+}
+
+type Status struct {
+	Paused          bool          `json:"paused"`
+	Window          domain.Window `json:"window"`
+	WindowEffective uint64        `json:"window_effective"`
+	NextOffset      uint64        `json:"next_offset"`
+}
+
+// Pause quiesces the apply pipeline so a window change takes effect at a
+// stable input position. Record and frontier commands are rejected while
+// paused. The pause itself is durable and survives reopen.
+func (r *Runtime) Pause() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fatal != nil {
+		return r.fatal
+	}
+	if r.paused {
+		return nil
+	}
+	if _, err := r.wal.Append("pause", r.clock().UnixNano(), struct{}{}); err != nil {
+		return err
+	}
+	r.paused = true
+	return nil
+}
+
+// Resume lifts the pause. The window change's effective position stays the
+// one determined when the change was made; it does not move to resume time.
+func (r *Runtime) Resume() error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fatal != nil {
+		return r.fatal
+	}
+	if !r.paused {
+		return nil
+	}
+	if _, err := r.wal.Append("resume", r.clock().UnixNano(), struct{}{}); err != nil {
+		return err
+	}
+	r.paused = false
+	return nil
+}
+
+// ChangeWindow replaces the join window at the current input position. The
+// switch is validated first: if the new window requires history that is no
+// longer available, the whole switch is rejected and the previous window,
+// results, and watermarks are preserved. Otherwise the re-evaluation of
+// unsealed records commits as one outbox batch.
+func (r *Runtime) ChangeWindow(w domain.Window) (WindowResult, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fatal != nil {
+		return WindowResult{}, r.fatal
+	}
+	if !r.paused {
+		return WindowResult{}, ErrPublicationNotPaused
+	}
+	if err := r.joiner.CheckWindow(w); err != nil {
+		return WindowResult{}, err
+	}
+	now := r.clock().UnixNano()
+	joinBefore := r.joiner.Snapshot()
+	frame, err := r.wal.Append("window", now, WindowCommand{Window: w})
+	if err != nil {
+		return WindowResult{}, err
+	}
+	outputs, err := r.joiner.ChangeWindow(w, now)
+	if err != nil {
+		r.joiner.Restore(joinBefore)
+		r.fatal = errors.New("runtime requires reopen after a durable window change could not be applied")
+		return WindowResult{}, err
+	}
+	batch, err := r.outbox.Commit(outputs, now)
+	if err != nil {
+		r.joiner.Restore(joinBefore)
+		r.fatal = errors.New("runtime requires reopen after durable window change could not be published")
+		return WindowResult{}, err
+	}
+	r.windowEffective = frame.Offset
+	r.linkEvidence(outputs)
+	return WindowResult{EffectiveOffset: frame.Offset, Batch: batch}, nil
+}
+
+func (r *Runtime) Status() Status {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return Status{Paused: r.paused, Window: r.joiner.Window(), WindowEffective: r.windowEffective, NextOffset: r.wal.NextOffset()}
+}
+
 func (r *Runtime) OpenConsumer(name string) publish.Consumer { return r.outbox.OpenConsumer(name) }
 func (r *Runtime) Poll(name string, generation, after uint64, limit int) ([]publish.Batch, error) {
 	return r.outbox.Poll(name, generation, after, limit)
@@ -197,7 +314,7 @@ func (r *Runtime) Checkpoint() (string, error) {
 		return "", r.fatal
 	}
 	now := r.clock().UnixNano()
-	state := State{Gate: r.gate.Snapshot(), Index: r.index.Snapshot(), Frontier: r.frontiers.Snapshot(), Join: r.joiner.Snapshot(), Outbox: r.outbox.Snapshot(), Evidence: r.evidence.Snapshot()}
+	state := State{Gate: r.gate.Snapshot(), Index: r.index.Snapshot(), Frontier: r.frontiers.Snapshot(), Join: r.joiner.Snapshot(), Outbox: r.outbox.Snapshot(), Evidence: r.evidence.Snapshot(), Paused: r.paused, WindowEffective: r.windowEffective}
 	raw, err := json.Marshal(state)
 	if err != nil {
 		return "", err
@@ -228,6 +345,8 @@ func (r *Runtime) restoreCheckpoint(path string) (uint64, error) {
 	r.joiner.Restore(state.Join)
 	r.outbox.Restore(state.Outbox)
 	r.evidence.Restore(state.Evidence)
+	r.paused = state.Paused
+	r.windowEffective = state.WindowEffective
 	return checkpoint.WALOffset, nil
 }
 
@@ -259,7 +378,23 @@ func (r *Runtime) replayAfter(offset uint64) error {
 			if err != nil {
 				return err
 			}
-			r.linkEvidence(command, outputs)
+			r.linkEvidence(outputs)
+		case "window":
+			var command WindowCommand
+			if err := json.Unmarshal(frame.Data, &command); err != nil {
+				return err
+			}
+			windowOutputs, err := r.joiner.ChangeWindow(command.Window, frame.At)
+			if err != nil {
+				return err
+			}
+			outputs = windowOutputs
+			r.windowEffective = frame.Offset
+			r.linkEvidence(outputs)
+		case "pause":
+			r.paused = true
+		case "resume":
+			r.paused = false
 		case "frontier":
 			var command FrontierCommand
 			if err := json.Unmarshal(frame.Data, &command); err != nil {
@@ -298,7 +433,7 @@ func (r *Runtime) replayAfter(offset uint64) error {
 	return nil
 }
 
-func (r *Runtime) linkEvidence(_ domain.Command, outputs []domain.Output) {
+func (r *Runtime) linkEvidence(outputs []domain.Output) {
 	for _, output := range outputs {
 		refs := []*domain.RecordRef{output.Left, output.Right}
 		for _, ref := range refs {

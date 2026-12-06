@@ -2,6 +2,7 @@ package join
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"sync"
 
@@ -10,16 +11,21 @@ import (
 	"peggedstream/temporal"
 )
 
+var ErrWindowHistoryUnavailable = errors.New("window change requires history that is no longer available")
+
 type Snapshot struct {
 	ActiveOutputs map[string]domain.Output `json:"active_outputs"`
 	ByRecord      map[string][]string      `json:"by_record"`
 	Pending       map[string]domain.Record `json:"pending"`
 	Retractions   map[string]domain.Output `json:"retractions"`
+	Window        *domain.Window           `json:"window,omitempty"`
+	WindowSeq     uint64                   `json:"window_seq"`
 }
 
 type Engine struct {
 	mu            sync.Mutex
 	window        domain.Window
+	windowSeq     uint64
 	contract      string
 	index         *temporal.Index
 	frontiers     *frontier.Tracker
@@ -92,6 +98,10 @@ func (e *Engine) Apply(record domain.Record, now int64) ([]domain.Output, error)
 func (e *Engine) SealEligible(now int64) []domain.Output {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.sealEligibleLocked(now)
+}
+
+func (e *Engine) sealEligibleLocked(now int64) []domain.Output {
 	leftFrontier, haveLeft := e.frontiers.Global(domain.Left, now)
 	rightFrontier, haveRight := e.frontiers.Global(domain.Right, now)
 	keys := make([]string, 0, len(e.pending))
@@ -129,6 +139,152 @@ func (e *Engine) SealEligible(now int64) []domain.Output {
 		delete(e.pending, key)
 	}
 	return outputs
+}
+
+// Window returns the join window currently in effect.
+func (e *Engine) Window() domain.Window {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.window
+}
+
+// CheckWindow validates a pending window change without mutating any state.
+// It rejects the switch when the new window would match a frontier-sealed
+// record against live history: that history was finalized under the old
+// rules and is no longer available for reinterpretation.
+func (e *Engine) CheckWindow(w domain.Window) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := w.Validate(); err != nil {
+		return err
+	}
+	return e.checkWindowLocked(w)
+}
+
+func (e *Engine) checkWindowLocked(w domain.Window) error {
+	for _, id := range e.sortedActiveIDsLocked() {
+		output := e.activeOutputs[id]
+		if output.Kind != domain.UnmatchedOutput {
+			continue
+		}
+		ref := output.Left
+		if ref == nil {
+			ref = output.Right
+		}
+		if ref == nil {
+			continue
+		}
+		record, ok := e.index.Version(*ref)
+		if !ok || record.Deleted {
+			continue
+		}
+		minTime, maxTime, minInclusive, maxInclusive := w.OppositeRange(record.EventTime, record.ID.Side)
+		for _, candidate := range e.index.Candidates(record.ID.Side.Opposite(), record.Key, minTime, maxTime, minInclusive, maxInclusive) {
+			left, right := record, candidate
+			if record.ID.Side == domain.Right {
+				left, right = candidate, record
+			}
+			if !w.Contains(left.EventTime, right.EventTime) {
+				continue
+			}
+			leftRef, rightRef := domain.Ref(left), domain.Ref(right)
+			matchID := domain.StableOutputID(domain.MatchOutput, &leftRef, &rightRef, e.contract)
+			if _, exists := e.activeOutputs[matchID]; !exists {
+				return fmt.Errorf("%w: sealed record %s would match %s", ErrWindowHistoryUnavailable, ref.String(), domain.Ref(candidate).String())
+			}
+		}
+	}
+	return nil
+}
+
+// ChangeWindow atomically moves every unsealed record to the new window.
+// Sealed (frontier-closed unmatched) results keep their old-rule
+// interpretation. Tentative matches the new window invalidates are retracted
+// and replacements are re-matched, all in the returned output slice so the
+// caller can commit them as one batch. The engine state is unchanged when an
+// error is returned.
+func (e *Engine) ChangeWindow(w domain.Window, now int64) ([]domain.Output, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := w.Validate(); err != nil {
+		return nil, err
+	}
+	if err := e.checkWindowLocked(w); err != nil {
+		return nil, err
+	}
+	e.windowSeq++
+	e.window = w
+	var outputs []domain.Output
+	freed := map[string]domain.Record{}
+	for _, id := range e.sortedActiveIDsLocked() {
+		output := e.activeOutputs[id]
+		if output.Kind != domain.MatchOutput || output.Left == nil || output.Right == nil {
+			continue
+		}
+		left, lok := e.index.Version(*output.Left)
+		right, rok := e.index.Version(*output.Right)
+		if lok && rok && !left.Deleted && !right.Deleted && w.Contains(left.EventTime, right.EventTime) {
+			continue
+		}
+		retractID := domain.StableOutputID(domain.RetractOutput, output.Left, output.Right, fmt.Sprintf("%s/%s/window-%d", e.contract, output.ID, e.windowSeq))
+		retraction := domain.Output{ID: retractID, Kind: domain.RetractOutput, Left: output.Left, Right: output.Right, Retracts: output.ID, Cause: "window-rules-changed", CreatedAt: now}
+		e.retractions[retractID] = retraction
+		e.removeActiveLocked(output)
+		outputs = append(outputs, retraction)
+		if lok && !left.Deleted {
+			freed[domain.Ref(left).String()] = left
+		}
+		if rok && !right.Deleted {
+			freed[domain.Ref(right).String()] = right
+		}
+	}
+	for _, record := range e.index.AllActive() {
+		if record.ID.Side != domain.Left || record.Deleted {
+			continue
+		}
+		minTime, maxTime, minInclusive, maxInclusive := w.OppositeRange(record.EventTime, domain.Left)
+		for _, candidate := range e.index.Candidates(domain.Right, record.Key, minTime, maxTime, minInclusive, maxInclusive) {
+			if !w.Contains(record.EventTime, candidate.EventTime) {
+				continue
+			}
+			leftRef, rightRef := domain.Ref(record), domain.Ref(candidate)
+			id := domain.StableOutputID(domain.MatchOutput, &leftRef, &rightRef, e.contract)
+			if _, exists := e.activeOutputs[id]; exists {
+				continue
+			}
+			output := domain.Output{ID: id, Kind: domain.MatchOutput, Left: &leftRef, Right: &rightRef, Cause: "window-change-rematch", CreatedAt: now}
+			e.addActiveLocked(output)
+			delete(e.pending, leftRef.String())
+			delete(e.pending, rightRef.String())
+			outputs = append(outputs, output)
+		}
+	}
+	for refString, record := range freed {
+		if e.hasActiveKindLocked(refString, domain.MatchOutput) || e.hasActiveKindLocked(refString, domain.UnmatchedOutput) {
+			continue
+		}
+		e.pending[refString] = record
+	}
+	outputs = append(outputs, e.sealEligibleLocked(now)...)
+	return outputs, nil
+}
+
+func (e *Engine) hasActiveKindLocked(refString string, kind domain.OutputKind) bool {
+	for id := range e.byRecord[refString] {
+		if output, ok := e.activeOutputs[id]; ok && output.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) sortedActiveIDsLocked() []string {
+	ids := make([]string, 0, len(e.activeOutputs))
+	for id := range e.activeOutputs {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func (e *Engine) retractForLocked(ref domain.RecordRef, cause string, now int64) []domain.Output {
@@ -195,6 +351,9 @@ func (e *Engine) Snapshot() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	s := Snapshot{ActiveOutputs: map[string]domain.Output{}, ByRecord: map[string][]string{}, Pending: map[string]domain.Record{}, Retractions: map[string]domain.Output{}}
+	window := e.window
+	s.Window = &window
+	s.WindowSeq = e.windowSeq
 	for k, v := range e.activeOutputs {
 		s.ActiveOutputs[k] = v
 	}
@@ -218,6 +377,10 @@ func (e *Engine) Restore(snapshot Snapshot) {
 	defer e.mu.Unlock()
 	e.activeOutputs, e.pending, e.retractions = map[string]domain.Output{}, map[string]domain.Record{}, map[string]domain.Output{}
 	e.byRecord = map[string]map[string]struct{}{}
+	if snapshot.Window != nil {
+		e.window = *snapshot.Window
+	}
+	e.windowSeq = snapshot.WindowSeq
 	for k, v := range snapshot.ActiveOutputs {
 		e.activeOutputs[k] = v
 	}
