@@ -23,10 +23,18 @@ type Index struct {
 	mu        sync.RWMutex
 	histories map[string]recordHistory
 	byKey     map[domain.Side]map[string]map[string]struct{}
+	// ordered tracks only active, non-deleted records by (event time, id) for
+	// each side and join key. It is rebuilt from histories on restore, so the
+	// on-disk snapshot format stays unchanged.
+	ordered map[domain.Side]*keyIndex
 }
 
 func NewIndex() *Index {
-	return &Index{histories: map[string]recordHistory{}, byKey: map[domain.Side]map[string]map[string]struct{}{domain.Left: {}, domain.Right: {}}}
+	return &Index{
+		histories: map[string]recordHistory{},
+		byKey:     map[domain.Side]map[string]map[string]struct{}{domain.Left: {}, domain.Right: {}},
+		ordered:   map[domain.Side]*keyIndex{domain.Left: newKeyIndex(), domain.Right: newKeyIndex()},
+	}
 }
 
 func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
@@ -35,6 +43,7 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 	id := record.ID.String()
 	history := idx.histories[id]
 	var previous *domain.Record
+	entry := keyEntry{EventTime: record.EventTime, RecordID: id}
 	if len(history.Versions) > 0 {
 		old := history.Versions[history.Active]
 		previous = &old
@@ -43,6 +52,16 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 		}
 		if old.Key != record.Key || old.EventTime != record.EventTime {
 			return nil, errors.New("record key and event_time are immutable across versions")
+		}
+		// The ordered entry is only (event time, record id), neither of which
+		// changes across versions, so touch the tree solely when the live
+		// status of the slot transitions. A pure payload amendment costs no
+		// tree maintenance at all.
+		switch {
+		case !old.Deleted && record.Deleted:
+			idx.ordered[record.ID.Side].remove(old.Key, entry)
+		case old.Deleted && !record.Deleted:
+			idx.ordered[record.ID.Side].insert(old.Key, entry)
 		}
 	} else if record.Version != 1 {
 		return nil, ErrVersionConflict
@@ -55,6 +74,9 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 		keys[record.Key] = map[string]struct{}{}
 	}
 	keys[record.Key][id] = struct{}{}
+	if len(history.Versions) == 1 && !record.Deleted {
+		idx.ordered[record.ID.Side].insert(record.Key, entry)
+	}
 	return previous, nil
 }
 
@@ -83,29 +105,30 @@ func (idx *Index) Version(ref domain.RecordRef) (domain.Record, bool) {
 	return domain.Record{}, false
 }
 
+// Candidates returns the active, non-deleted records of side sharing key
+// whose event time falls inside the window bounds. The lookup walks only the
+// matching time slice of the per-key ordered index: its cost grows with the
+// window hits rather than the key's entire history. Output ordering (event
+// time, then record id) and endpoint inclusivity are identical to the legacy
+// full scan, so callers and stable output identities do not change.
 func (idx *Index) Candidates(side domain.Side, key string, minTime, maxTime int64, minInclusive, maxInclusive bool) []domain.Record {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
-	ids := idx.byKey[side][key]
-	out := make([]domain.Record, 0, len(ids))
-	for id := range ids {
-		history := idx.histories[id]
+	entries := idx.ordered[side].rangeEntries(key, minTime, maxTime, minInclusive, maxInclusive, nil)
+	out := make([]domain.Record, 0, len(entries))
+	for _, entry := range entries {
+		history, ok := idx.histories[entry.RecordID]
+		if !ok || len(history.Versions) == 0 {
+			continue
+		}
 		record := history.Versions[history.Active]
+		// Defense in depth: the ordered index only holds live entries, but the
+		// active version is always the source of truth for payload and state.
 		if record.Deleted {
 			continue
 		}
-		lowOK := record.EventTime > minTime || (minInclusive && record.EventTime == minTime)
-		highOK := record.EventTime < maxTime || (maxInclusive && record.EventTime == maxTime)
-		if lowOK && highOK {
-			out = append(out, cloneRecord(record))
-		}
+		out = append(out, cloneRecord(record))
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].EventTime != out[j].EventTime {
-			return out[i].EventTime < out[j].EventTime
-		}
-		return out[i].ID.String() < out[j].ID.String()
-	})
 	return out
 }
 
@@ -148,6 +171,9 @@ func Restore(snapshot IndexSnapshot) *Index {
 			idx.byKey[record.ID.Side][record.Key] = map[string]struct{}{}
 		}
 		idx.byKey[record.ID.Side][record.Key][id] = struct{}{}
+		if !record.Deleted {
+			idx.ordered[record.ID.Side].insert(record.Key, keyEntry{EventTime: record.EventTime, RecordID: id})
+		}
 	}
 	return idx
 }

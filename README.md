@@ -50,4 +50,19 @@ Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active 
 - WAL and outbox frames carry length and SHA-256; a torn or corrupt tail is rejected.
 - Checkpoint recovery replays only the uncovered WAL tail and reconciles already durable output IDs.
 
+### Hot-key candidate lookup
+
+Per `(side, key)` the temporal index keeps an ordered, deterministic treap over
+the *active, non-deleted* records keyed by `(event time, record id)`. A window
+probe therefore walks only the matching time slice — `O(log n + hits)` — rather
+than scanning the key's entire history, so a single heavily reused key spanning
+a long time range no longer slows every input on that key. Only the live
+version of a record is present; amendments, deletes and re-inserts maintain the
+slot as its status transitions, while payload-only amendments touch no tree
+state. Tree priorities are derived by FNV-1a from the entry (no RNG), so the
+structure rebuilds identically after a checkpoint reopen. The probe index is
+never serialized: checkpoints keep the same `histories` format and reconstruct
+the trees on restore, preserving candidate ordering, window endpoint
+inclusivity, active-version semantics and stable output identities.
+
 Run the native suite with `go test ./...`. The author package contains independent workload/oracle and controlled-defect evidence; it is intentionally absent from this production tree.
