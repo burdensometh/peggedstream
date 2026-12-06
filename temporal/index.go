@@ -38,11 +38,8 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 	if len(history.Versions) > 0 {
 		old := history.Versions[history.Active]
 		previous = &old
-		if record.Version != old.Version+1 {
-			return nil, ErrVersionConflict
-		}
-		if old.Key != record.Key || old.EventTime != record.EventTime {
-			return nil, errors.New("record key and event_time are immutable across versions")
+		if err := checkRecordLocked(history, record); err != nil {
+			return nil, err
 		}
 	} else if record.Version != 1 {
 		return nil, ErrVersionConflict
@@ -56,6 +53,34 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 	}
 	keys[record.Key][id] = struct{}{}
 	return previous, nil
+}
+
+// CheckPut performs the same admission rules as Put without mutating the
+// index. Paired transactions use it to pre-flight both facts before the
+// shared request is committed, so an immutable-field or version violation
+// on either side rejects the whole pair with no index change.
+func (idx *Index) CheckPut(record domain.Record) error {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	history := idx.histories[record.ID.String()]
+	if len(history.Versions) > 0 {
+		return checkRecordLocked(history, record)
+	}
+	if record.Version != 1 {
+		return ErrVersionConflict
+	}
+	return nil
+}
+
+func checkRecordLocked(history recordHistory, record domain.Record) error {
+	old := history.Versions[history.Active]
+	if record.Version != old.Version+1 {
+		return ErrVersionConflict
+	}
+	if old.Key != record.Key || old.EventTime != record.EventTime {
+		return errors.New("record key and event_time are immutable across versions")
+	}
+	return nil
 }
 
 func (idx *Index) Active(id domain.RecordID) (domain.Record, bool) {

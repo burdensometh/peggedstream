@@ -81,6 +81,13 @@ func (c Command) Validate() error {
 	if strings.TrimSpace(c.RequestID) == "" {
 		return errors.New("request_id is required")
 	}
+	return c.validateRecord()
+}
+
+// validateRecord checks the fact carried by a command without requiring
+// its own request identity. Pair commands embed facts whose identity is the
+// enclosing pair request id.
+func (c Command) validateRecord() error {
 	if c.Kind != Upsert && c.Kind != Delete {
 		return fmt.Errorf("unsupported command kind %q", c.Kind)
 	}

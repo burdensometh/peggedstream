@@ -127,6 +127,79 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 	return batch, nil
 }
 
+// IngestPair commits a left/right pair as one transaction under the pair's
+// single request identity. Both independent partitions are jointly validated
+// by the gate before any state changes; a sequence or version error on either
+// side returns before the WAL, index, join or outbox are touched. The pair is
+// persisted as one checksum-framed "pair" WAL record, applied to the join as
+// one transition, and published as exactly one outbox batch. A crash after the
+// frame is durable therefore replays one pair of facts and one batch.
+func (r *Runtime) IngestPair(pair domain.PairCommand) (publish.Batch, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.fatal != nil {
+		return publish.Batch{}, r.fatal
+	}
+	now := r.clock().UnixNano()
+	gateBefore := r.gate.Snapshot()
+	// Joint validation plus atomic gate commit: DecidePair only mutates the
+	// gate after both sides pass their sequence/version/identity checks and
+	// it short-circuits exact request retries as duplicates.
+	decision, err := r.gate.DecidePair(pair)
+	if err != nil {
+		return publish.Batch{}, err
+	}
+	if decision.Duplicate {
+		return publish.Batch{}, nil
+	}
+	// Read-only index pre-flight for both facts (version progression and
+	// key/event-time immutability). The gate transitions above are only
+	// in-memory; roll them back if the index rejects either side so a failed
+	// transaction leaves the gate, index, WAL and outputs untouched.
+	for _, record := range []domain.Record{domain.RecordFromCommand(pair.Left), domain.RecordFromCommand(pair.Right)} {
+		if err := r.index.CheckPut(record); err != nil {
+			r.gate.Restore(gateBefore)
+			return publish.Batch{}, err
+		}
+	}
+	// One WAL frame is the commit record of the whole transaction. A torn
+	// tail is rejected by the WAL reader; a complete frame replays both facts.
+	if _, err = r.wal.Append("pair", now, pair); err != nil {
+		r.gate.Restore(gateBefore)
+		return publish.Batch{}, err
+	}
+	r.journal.AppendPair(decision)
+	indexBefore := r.index.Snapshot()
+	joinBefore := r.joiner.Snapshot()
+	records := []domain.Record{domain.RecordFromCommand(pair.Left), domain.RecordFromCommand(pair.Right)}
+	outputs, err := r.joiner.ApplyMany(records, now)
+	if err != nil {
+		r.fatal = errors.New("runtime requires reopen after a durable pair could not be applied")
+		return publish.Batch{}, err
+	}
+	batch, err := r.outbox.Commit(outputs, now)
+	if err != nil {
+		r.index = temporal.Restore(indexBefore)
+		r.joiner, _ = join.New(r.config.Window, r.config.Contract, r.index, r.frontiers)
+		r.joiner.Restore(joinBefore)
+		r.fatal = errors.New("runtime requires reopen after a durable pair could not be published")
+		return publish.Batch{}, err
+	}
+	r.linkOutputEvidence(outputs)
+	return batch, nil
+}
+
+// CommitPair is an alias for IngestPair for callers that prefer the
+// transaction-commit vocabulary.
+func (r *Runtime) CommitPair(pair domain.PairCommand) (publish.Batch, error) {
+	return r.IngestPair(pair)
+}
+
+// PairIngest is another entry-point name for the paired transaction.
+func (r *Runtime) PairIngest(pair domain.PairCommand) (publish.Batch, error) {
+	return r.IngestPair(pair)
+}
+
 type FrontierCommand struct {
 	Action     string      `json:"action"`
 	Side       domain.Side `json:"side"`
@@ -137,6 +210,16 @@ type FrontierCommand struct {
 	IdleEpoch  uint64      `json:"idle_epoch,omitempty"`
 	IdleUntil  int64       `json:"idle_until,omitempty"`
 }
+
+// PairCommand is the atomic left/right paired input transaction exposed by
+// the runtime API. It is an alias of the durable domain type so callers can
+// name it from either package.
+type PairCommand = domain.PairCommand
+
+// PairInput and PairRequest are alternate vocabulary names for the same
+// paired transaction request.
+type PairInput = domain.PairCommand
+type PairRequest = domain.PairCommand
 
 func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) {
 	r.mu.Lock()
@@ -260,6 +343,25 @@ func (r *Runtime) replayAfter(offset uint64) error {
 				return err
 			}
 			r.linkEvidence(command, outputs)
+		case "pair":
+			var pair domain.PairCommand
+			if err := json.Unmarshal(frame.Data, &pair); err != nil {
+				return err
+			}
+			decision, err := r.gate.DecidePair(pair)
+			if err != nil {
+				return err
+			}
+			if decision.Duplicate {
+				continue
+			}
+			r.journal.AppendPair(decision)
+			records := []domain.Record{domain.RecordFromCommand(pair.Left), domain.RecordFromCommand(pair.Right)}
+			outputs, err = r.joiner.ApplyMany(records, frame.At)
+			if err != nil {
+				return err
+			}
+			r.linkOutputEvidence(outputs)
 		case "frontier":
 			var command FrontierCommand
 			if err := json.Unmarshal(frame.Data, &command); err != nil {
@@ -299,6 +401,10 @@ func (r *Runtime) replayAfter(offset uint64) error {
 }
 
 func (r *Runtime) linkEvidence(_ domain.Command, outputs []domain.Output) {
+	r.linkOutputEvidence(outputs)
+}
+
+func (r *Runtime) linkOutputEvidence(outputs []domain.Output) {
 	for _, output := range outputs {
 		refs := []*domain.RecordRef{output.Left, output.Right}
 		for _, ref := range refs {

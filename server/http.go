@@ -29,6 +29,8 @@ func (a *API) routes() {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	a.mux.HandleFunc("POST /v1/records", a.ingest)
+	a.mux.HandleFunc("POST /v1/pairs", a.ingestPair)
+	a.mux.HandleFunc("POST /v1/records/pair", a.ingestPair)
 	a.mux.HandleFunc("POST /v1/frontiers", a.applyFrontier)
 	a.mux.HandleFunc("POST /v1/consumers/open", a.openConsumer)
 	a.mux.HandleFunc("GET /v1/consumers/{name}/poll", a.poll)

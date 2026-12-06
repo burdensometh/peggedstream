@@ -28,6 +28,18 @@ curl -sS -X POST http://127.0.0.1:8086/v1/records -H 'content-type: application/
 curl -sS -X POST http://127.0.0.1:8086/v1/records -H 'content-type: application/json' -d '{"request_id":"payment-1-v1","kind":"upsert","id":{"side":"right","source":"payments","partition":"p0","sequence":1},"key":"acct-7","event_time":108,"version":1,"payload":{"payment":"p-1"}}'
 ```
 
+When a business rule requires the left and right facts to be accepted together, submit them as one paired transaction on `POST /v1/pairs` (the alias `POST /v1/records/pair` accepts the same body). The pair carries **one** `request_id` bound to the digest of both commands; the two sides are validated jointly against their independent partitions before anything is committed. A sequence, version, shape, or immutability failure on either side rejects the whole pair — the gate, temporal index, frontier state, outputs, and WAL are unchanged — and the pair is published as exactly one outbox batch. Retrying the same request id with the same content is idempotent; the same request id with changed content is rejected. Ordinary `POST /v1/records` ingestion still advances each side independently.
+
+```sh
+curl -sS -X POST http://127.0.0.1:8086/v1/pairs -H 'content-type: application/json' -d '{
+  "request_id":"pair-order-payment-1",
+  "left":{"kind":"upsert","id":{"side":"left","source":"orders","partition":"p0","sequence":1},"key":"acct-7","event_time":100,"version":1,"payload":{"order":"o-1"}},
+  "right":{"kind":"upsert","id":{"side":"right","source":"payments","partition":"p0","sequence":1},"key":"acct-7","event_time":108,"version":1,"payload":{"payment":"p-1"}}
+}'
+```
+
+The pair is persisted as a single checksum-framed `pair` WAL record, so a crash after commit replays exactly one pair of facts and reconciles them into one batch of matches (stable output identities make replay idempotent). The Go entry point is `runtime.Runtime.IngestPair(domain.PairCommand{...})` (also `CommitPair` / `PairIngest`, and the `runtime.PairCommand`/`PairInput`/`PairRequest` aliases).
+
 Consumers are generation-fenced. Opening the same name again invalidates the older generation.
 
 ```sh
@@ -43,6 +55,8 @@ Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active 
 ## Correctness model
 
 - A request ID is permanently bound to one command digest.
+- A paired transaction (`POST /v1/pairs`) uses one request ID bound to the digest of its left/right content; both independent partitions are jointly validated before commit, and any side's rejection leaves gate, index, frontier, outputs, and WAL untouched.
+- A pair is one atomic WAL frame and one outbox batch; crash replay of that frame rebuilds exactly the two facts and the pair's matches, and replaying twice cannot duplicate a batch because output IDs are stable and already-durable outputs are reconciled.
 - First-seen partition sequences are contiguous; amendments advance a record version by exactly one.
 - Join keys and event times are immutable across versions.
 - Match identity includes both input identities and versions, never enumeration order.

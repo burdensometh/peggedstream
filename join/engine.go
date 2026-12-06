@@ -46,6 +46,28 @@ func New(window domain.Window, contract string, index *temporal.Index, frontiers
 func (e *Engine) Apply(record domain.Record, now int64) ([]domain.Output, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	return e.applyLocked(record, now)
+}
+
+// ApplyMany applies several records as one engine transition: the lock is
+// held across all records so concurrent readers never observe a half-applied
+// paired transaction. The returned outputs are the concatenation of the
+// incremental outputs of each record, in application order.
+func (e *Engine) ApplyMany(records []domain.Record, now int64) ([]domain.Output, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	var outputs []domain.Output
+	for _, record := range records {
+		part, err := e.applyLocked(record, now)
+		if err != nil {
+			return outputs, err
+		}
+		outputs = append(outputs, part...)
+	}
+	return outputs, nil
+}
+
+func (e *Engine) applyLocked(record domain.Record, now int64) ([]domain.Output, error) {
 	previous, err := e.index.Put(record)
 	if err != nil {
 		return nil, err
