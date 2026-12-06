@@ -41,8 +41,12 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 		if record.Version != old.Version+1 {
 			return nil, ErrVersionConflict
 		}
-		if old.Key != record.Key || old.EventTime != record.EventTime {
-			return nil, errors.New("record key and event_time are immutable across versions")
+		// Event time remains immutable, but an amendment may re-key the
+		// record while preserving its business identity (side/source/
+		// partition/sequence). The active-version map must follow the
+		// new key so the old key cannot resurface during lookup or replay.
+		if old.EventTime != record.EventTime {
+			return nil, errors.New("record event_time is immutable across versions")
 		}
 	} else if record.Version != 1 {
 		return nil, ErrVersionConflict
@@ -51,6 +55,14 @@ func (idx *Index) Put(record domain.Record) (*domain.Record, error) {
 	history.Active = len(history.Versions) - 1
 	idx.histories[id] = history
 	keys := idx.byKey[record.ID.Side]
+	if previous != nil && previous.Key != record.Key {
+		if bucket := keys[previous.Key]; bucket != nil {
+			delete(bucket, id)
+			if len(bucket) == 0 {
+				delete(keys, previous.Key)
+			}
+		}
+	}
 	if keys[record.Key] == nil {
 		keys[record.Key] = map[string]struct{}{}
 	}

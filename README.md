@@ -44,8 +44,10 @@ Create a checkpoint with `POST /v1/checkpoints`. `GET /v1/outputs` shows active 
 
 - A request ID is permanently bound to one command digest.
 - First-seen partition sequences are contiguous; amendments advance a record version by exactly one.
-- Join keys and event times are immutable across versions.
+- Join keys may be amended across versions while the record's business identity (side/source/partition/sequence) is preserved; event times remain immutable.
 - Match identity includes both input identities and versions, never enumeration order.
+- A re-key emits, in one durable batch, the retractions of every active output for the superseded version (old-key matches and old-key unmatched rows) before the matches justified by the new key.
+- A record whose counterpart was sealed unmatched is re-pended when that match is withdrawn, and its stale unmatched row is retracted in the same batch that publishes the new match.
 - Amendment output is one durable batch containing retractions before replacements.
 - WAL and outbox frames carry length and SHA-256; a torn or corrupt tail is rejected.
 - Checkpoint recovery replays only the uncovered WAL tail and reconciles already durable output IDs.

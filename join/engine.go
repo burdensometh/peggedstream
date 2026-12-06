@@ -50,13 +50,22 @@ func (e *Engine) Apply(record domain.Record, now int64) ([]domain.Output, error)
 	if err != nil {
 		return nil, err
 	}
-	var outputs []domain.Output
+	// Retractions must always precede replacements so a single output
+	// batch consistently withdraws the prior view before publishing the
+	// new one. An amendment may re-key the record; every active output
+	// tied to the superseded version (old-key matches and old-key
+	// unmatched rows) is withdrawn here.
+	var retractions []domain.Output
+	var replacements []domain.Output
 	if previous != nil {
-		outputs = append(outputs, e.retractForLocked(domain.Ref(*previous), "input-version-superseded", now)...)
-		delete(e.pending, domain.Ref(*previous).String())
+		prior := domain.Ref(*previous)
+		retracted, orphans := e.retractForLocked(prior, "input-version-superseded", now)
+		retractions = append(retractions, retracted...)
+		delete(e.pending, prior.String())
+		e.pendOrphansLocked(orphans)
 	}
 	if record.Deleted {
-		return outputs, nil
+		return retractions, nil
 	}
 	minTime, maxTime, minInclusive, maxInclusive := e.window.OppositeRange(record.EventTime, record.ID.Side)
 	candidates := e.index.Candidates(record.ID.Side.Opposite(), record.Key, minTime, maxTime, minInclusive, maxInclusive)
@@ -74,19 +83,27 @@ func (e *Engine) Apply(record domain.Record, now int64) ([]domain.Output, error)
 		leftRef, rightRef := domain.Ref(left), domain.Ref(right)
 		id := domain.StableOutputID(domain.MatchOutput, &leftRef, &rightRef, e.contract)
 		if _, exists := e.activeOutputs[id]; exists {
+			delete(e.pending, leftRef.String())
+			delete(e.pending, rightRef.String())
+			matched++
 			continue
 		}
+		// A record that was earlier sealed unmatched is pulled back into
+		// the active match set; the stale outer-join row must be
+		// retracted in this same batch.
+		retractions = append(retractions, e.retractUnmatchedLocked(leftRef, "match-supersedes-unmatched", now)...)
+		retractions = append(retractions, e.retractUnmatchedLocked(rightRef, "match-supersedes-unmatched", now)...)
 		output := domain.Output{ID: id, Kind: domain.MatchOutput, Left: &leftRef, Right: &rightRef, Cause: "bounded-window-match", CreatedAt: now}
 		e.addActiveLocked(output)
 		delete(e.pending, leftRef.String())
 		delete(e.pending, rightRef.String())
-		outputs = append(outputs, output)
+		replacements = append(replacements, output)
 		matched++
 	}
 	if matched == 0 {
 		e.pending[domain.Ref(record).String()] = record
 	}
-	return outputs, nil
+	return append(retractions, replacements...), nil
 }
 
 func (e *Engine) SealEligible(now int64) []domain.Output {
@@ -131,7 +148,7 @@ func (e *Engine) SealEligible(now int64) []domain.Output {
 	return outputs
 }
 
-func (e *Engine) retractForLocked(ref domain.RecordRef, cause string, now int64) []domain.Output {
+func (e *Engine) retractForLocked(ref domain.RecordRef, cause string, now int64) ([]domain.Output, []domain.RecordRef) {
 	ids := e.byRecord[ref.String()]
 	ordered := make([]string, 0, len(ids))
 	for id := range ids {
@@ -139,9 +156,67 @@ func (e *Engine) retractForLocked(ref domain.RecordRef, cause string, now int64)
 	}
 	sort.Strings(ordered)
 	outputs := make([]domain.Output, 0, len(ordered))
+	var orphans []domain.RecordRef
 	for _, id := range ordered {
 		old, ok := e.activeOutputs[id]
 		if !ok {
+			continue
+		}
+		retractID := domain.StableOutputID(domain.RetractOutput, old.Left, old.Right, e.contract+"/"+old.ID)
+		retraction := domain.Output{ID: retractID, Kind: domain.RetractOutput, Left: old.Left, Right: old.Right, Retracts: old.ID, Cause: cause, CreatedAt: now}
+		e.retractions[retractID] = retraction
+		e.removeActiveLocked(old)
+		outputs = append(outputs, retraction)
+		// Any counterpart that just lost its final active output becomes
+		// unmatched again and must stay eligible for the outer frontier.
+		// Only counterparts are considered; the superseded record itself
+		// is re-evaluated by the caller under its new key.
+		for _, peer := range []*domain.RecordRef{old.Left, old.Right} {
+			if peer == nil || peer.String() == ref.String() {
+				continue
+			}
+			orphans = append(orphans, *peer)
+		}
+	}
+	return outputs, orphans
+}
+
+// pendOrphansLocked returns active, non-deleted records to the unmatched
+// set after their last match was withdrawn. Their current (possibly
+// re-keyed) identity is taken from the temporal index, so a stale key can
+// never be used to seal or re-match the record. A peer that is itself
+// currently matched (for example after its own amendment) is left alone.
+func (e *Engine) pendOrphansLocked(refs []domain.RecordRef) {
+	for _, ref := range refs {
+		active, ok := e.index.Active(ref.ID)
+		if !ok || active.Deleted {
+			continue
+		}
+		current := domain.Ref(active)
+		if len(e.byRecord[current.String()]) != 0 {
+			continue
+		}
+		if _, exists := e.pending[current.String()]; exists {
+			continue
+		}
+		e.pending[current.String()] = active
+	}
+}
+
+// retractUnmatchedLocked withdraws an active outer-join row for a record
+// that has just acquired a real match. The unmatched row and its
+// replacement match are emitted in the same output batch.
+func (e *Engine) retractUnmatchedLocked(ref domain.RecordRef, cause string, now int64) []domain.Output {
+	ids := e.byRecord[ref.String()]
+	ordered := make([]string, 0, len(ids))
+	for id := range ids {
+		ordered = append(ordered, id)
+	}
+	sort.Strings(ordered)
+	var outputs []domain.Output
+	for _, id := range ordered {
+		old, ok := e.activeOutputs[id]
+		if !ok || old.Kind != domain.UnmatchedOutput {
 			continue
 		}
 		retractID := domain.StableOutputID(domain.RetractOutput, old.Left, old.Right, e.contract+"/"+old.ID)

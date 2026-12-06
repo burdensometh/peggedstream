@@ -42,3 +42,53 @@ func TestSnapshotRestoresHistory(t *testing.T) {
 		t.Fatal("historical version missing")
 	}
 }
+
+func keyed(side domain.Side, sequence, version uint64, event int64, key string) domain.Record {
+	r := rec(side, sequence, version, event, false)
+	r.Key = key
+	return r
+}
+
+func TestKeyMutationPreservesIdentityAndMovesActiveBucket(t *testing.T) {
+	idx := NewIndex()
+	original := keyed(domain.Left, 1, 1, 100, "old")
+	if _, err := idx.Put(original); err != nil {
+		t.Fatal(err)
+	}
+	amended := keyed(domain.Left, 1, 2, 100, "new")
+	previous, err := idx.Put(amended)
+	if err != nil {
+		t.Fatalf("key amendment rejected: %v", err)
+	}
+	if previous == nil || previous.Key != "old" || previous.Version != 1 {
+		t.Fatalf("previous version not reported: %+v", previous)
+	}
+	if active, ok := idx.Active(original.ID); !ok || active.Key != "new" || active.Version != 2 {
+		t.Fatalf("active identity not preserved: %+v %v", active, ok)
+	}
+	if got := idx.Candidates(domain.Left, "old", 100, 100, true, true); len(got) != 0 {
+		t.Fatalf("old key resurfaced: %+v", got)
+	}
+	if got := idx.Candidates(domain.Left, "new", 100, 100, true, true); len(got) != 1 || got[0].Version != 2 {
+		t.Fatalf("new key missing: %+v", got)
+	}
+	if _, ok := idx.Version(domain.RecordRef{ID: original.ID, Version: 1}); !ok {
+		t.Fatal("historical old-key version must remain for evidence")
+	}
+
+	restored := Restore(idx.Snapshot())
+	if got := restored.Candidates(domain.Left, "old", 100, 100, true, true); len(got) != 0 {
+		t.Fatalf("restored index resurrected old key: %+v", got)
+	}
+	if got := restored.Candidates(domain.Left, "new", 100, 100, true, true); len(got) != 1 {
+		t.Fatalf("restored new key missing: %+v", got)
+	}
+}
+
+func TestEventTimeRemainsImmutable(t *testing.T) {
+	idx := NewIndex()
+	_, _ = idx.Put(keyed(domain.Left, 1, 1, 100, "k"))
+	if _, err := idx.Put(keyed(domain.Left, 1, 2, 101, "k")); err == nil {
+		t.Fatal("event time mutation accepted")
+	}
+}

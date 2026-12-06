@@ -123,7 +123,7 @@ func (r *Runtime) Ingest(command domain.Command) (publish.Batch, error) {
 		r.fatal = errors.New("runtime requires reopen after durable input could not be published")
 		return publish.Batch{}, err
 	}
-	r.linkEvidence(command, outputs)
+	r.linkEvidence(outputs)
 	return batch, nil
 }
 
@@ -177,6 +177,7 @@ func (r *Runtime) ApplyFrontier(command FrontierCommand) (publish.Batch, error) 
 		r.fatal = errors.New("runtime requires reopen after durable frontier could not be published")
 		return publish.Batch{}, err
 	}
+	r.linkEvidence(outputs)
 	return batch, nil
 }
 
@@ -259,7 +260,6 @@ func (r *Runtime) replayAfter(offset uint64) error {
 			if err != nil {
 				return err
 			}
-			r.linkEvidence(command, outputs)
 		case "frontier":
 			var command FrontierCommand
 			if err := json.Unmarshal(frame.Data, &command); err != nil {
@@ -294,11 +294,12 @@ func (r *Runtime) replayAfter(offset uint64) error {
 		if _, err := r.outbox.Commit(missing, frame.At); err != nil {
 			return err
 		}
+		r.linkEvidence(outputs)
 	}
 	return nil
 }
 
-func (r *Runtime) linkEvidence(_ domain.Command, outputs []domain.Output) {
+func (r *Runtime) linkEvidence(outputs []domain.Output) {
 	for _, output := range outputs {
 		refs := []*domain.RecordRef{output.Left, output.Right}
 		for _, ref := range refs {
